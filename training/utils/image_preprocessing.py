@@ -54,6 +54,26 @@ def process_image(image_data, image_size_width, image_size_height, mode, crop_of
 
     return resized_top_half, resized_bottom_half, elapsed_time
 
+def is_decodable_image(file_path):
+    """画像ファイルが空でなく、最後までデコードできるかを返す。
+
+    容量不足等で途中まで書かれたファイル（0 byte・ヘッダのみ）を検出するために使う。
+
+    Args:
+        file_path (str): 画像ファイルのパス
+
+    Returns:
+        bool: 読めれば True、空・破損・読み込み失敗なら False
+    """
+    try:
+        raw = np.fromfile(file_path, dtype=np.uint8)
+    except OSError:
+        return False
+    if raw.size == 0:
+        return False
+    return cv2.imdecode(raw, cv2.IMREAD_UNCHANGED) is not None
+
+
 def load_image_as_byte_array(file_path):
     """ 画像ファイルを読み込み、PNG形式でエンコードしてバイト配列に変換する関数
 

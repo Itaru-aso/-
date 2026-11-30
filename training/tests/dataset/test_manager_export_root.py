@@ -383,3 +383,79 @@ class TestPoolSyncDeleteRatioGuard:
 
         good_pool, _ = _pools(cfg)
         assert len(os.listdir(good_pool)) == 25
+
+
+class TestPoolWriteIsCrashSafe:
+    """容量不足等で書き込みが途中で失敗しても、壊れた画像が pool に残り続けないこと。
+
+    2026-11-27 の 03CZT8 バッチで、ディスク満杯時に 0 byte / 54 byte の bmp が pool に残り、
+    「既存はスキップ」のため再実行でも作り直されず、学習が UnidentifiedImageError で失敗した。
+    """
+
+    def _setup(self, tmp_path):
+        from dataset import DatasetManager
+
+        cfg, binary_base = _setup_good_defect(tmp_path)
+        _write_fake_image(os.path.join(binary_base, "cat-good", "OK_image_20_top.bmp"))
+        _write_fake_image(os.path.join(binary_base, "cat-good", "OK_image_21_top.bmp"))
+        return DatasetManager(cfg), cfg
+
+    @pytest.mark.parametrize("broken_bytes", [b"", b"BM" + b"\x00" * 52])
+    def test_broken_existing_pool_copy_is_regenerated(self, tmp_path, broken_bytes):
+        mgr, cfg = self._setup(tmp_path)
+        mgr.process_annotated_images(modes=("monochro",))
+        good_pool, _ = _pools(cfg)
+        target = os.path.join(good_pool, "OK_image_20_0.bmp")
+        with open(target, "wb") as f:  # 途中で切れたファイルを模擬
+            f.write(broken_bytes)
+
+        mgr.process_annotated_images(modes=("monochro",))
+
+        img = cv2.imdecode(np.fromfile(target, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert img is not None
+
+    def test_valid_existing_pool_copy_is_not_rewritten(self, tmp_path):
+        mgr, cfg = self._setup(tmp_path)
+        mgr.process_annotated_images(modes=("monochro",))
+        good_pool, _ = _pools(cfg)
+        target = os.path.join(good_pool, "OK_image_20_0.bmp")
+        os.utime(target, (1_000_000_000, 1_000_000_000))
+
+        mgr.process_annotated_images(modes=("monochro",))
+
+        assert os.path.getmtime(target) == 1_000_000_000
+
+    def test_write_failure_raises_and_leaves_no_partial_file(self, tmp_path, monkeypatch):
+        import builtins
+
+        import dataset.manager as manager_module
+
+        mgr, cfg = self._setup(tmp_path)
+        real_open = builtins.open
+
+        class _DiskFull:
+            def __init__(self, f):
+                self._f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._f.close()
+                return False
+
+            def write(self, data):
+                self._f.write(data[:10])
+                raise OSError(28, "No space left on device")
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            f = real_open(path, mode, *args, **kwargs)
+            return _DiskFull(f) if "w" in mode and "_pool" in str(path) else f
+
+        monkeypatch.setattr(manager_module, "open", fake_open, raising=False)
+
+        with pytest.raises(OSError):
+            mgr.process_annotated_images(modes=("monochro",))
+
+        good_pool, _ = _pools(cfg)
+        assert os.listdir(good_pool) == []

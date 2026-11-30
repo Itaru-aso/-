@@ -6,6 +6,8 @@ import random
 import re
 from collections import defaultdict
 
+from utils.image_preprocessing import is_decodable_image
+
 
 def create_split(dataset_path, seed=42, val_ratio=1/3, k_folds=5):
     """データセットを val/test に分割し、test/good の K-fold CV も作成する。
@@ -127,10 +129,19 @@ def split_pool_to_train_test(defect_pool_path, good_pool_path, dataset_path,
             for f in sorted(files):
                 src = os.path.join(pool_path, f)
                 dst = os.path.join(dest_dir, f)
-                if not os.path.exists(dst):
-                    shutil.copy2(src, dst)
-                    result[count_key] += 1
-                    result['files'].append({'src': src, 'dst': dst})
+                # 壊れた既存コピー（容量不足等の残骸）は、pool 側が正常なら作り直す
+                if os.path.exists(dst) and (is_decodable_image(dst) or not is_decodable_image(src)):
+                    continue
+                tmp = dst + '.partial'
+                try:
+                    shutil.copy2(src, tmp)
+                    os.replace(tmp, dst)
+                except BaseException:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                    raise
+                result[count_key] += 1
+                result['files'].append({'src': src, 'dst': dst})
 
     return result
 

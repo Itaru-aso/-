@@ -6,7 +6,7 @@ import datetime
 import cv2
 import numpy as np
 
-from utils.image_preprocessing import load_image_as_byte_array
+from utils.image_preprocessing import is_decodable_image, load_image_as_byte_array
 from utils.split_manager import split_pool_to_train_test
 
 IMAGE_EXTENSIONS = ('.bmp', '.png', '.jpg', '.jpeg', '.tiff')
@@ -63,9 +63,25 @@ class DatasetManager:
 
     @staticmethod
     def _copy_if_new(image_array, dst_path):
-        """OpenCV 画像配列を dst_path に書き込み (既存はスキップ)"""
-        if not os.path.exists(dst_path):
-            cv2.imwrite(dst_path, image_array)
+        """OpenCV 画像配列を dst_path に書き込む（正常に読める既存ファイルはスキップ）。
+
+        容量不足等で途中まで書かれたファイルを残さないよう、一時ファイルに書いてから置き換える。
+        既存ファイルが壊れていれば（過去の書き込み失敗の残骸）作り直す。書き込み失敗は例外にする。
+        """
+        if os.path.exists(dst_path) and is_decodable_image(dst_path):
+            return
+        ok, buf = cv2.imencode(os.path.splitext(dst_path)[1], image_array)
+        if not ok:
+            raise OSError(f"画像のエンコードに失敗しました: {dst_path}")
+        tmp_path = dst_path + ".partial"
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(buf.tobytes())
+            os.replace(tmp_path, dst_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
 
     @staticmethod
     def _load_category_map(export_root, dataset_id):

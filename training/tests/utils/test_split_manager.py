@@ -378,3 +378,60 @@ PINNED_KEYS = ("image_111412_118", "image_111412_314", "image_140037_003",
                "image_160651_131", "image_102332_793", "image_093532_400",
                "image_112225_152", "image_140321_082", "image_101503_207",
                "image_123344_129", "image_155901_456")
+
+
+class TestSplitPoolCopyIsCrashSafe:
+    """pool→dataset のコピーで、壊れた dataset 側のファイルが残り続けないこと（2026-11-27 障害）。"""
+
+    @staticmethod
+    def _write_bmp(path, size=(8, 8)):
+        import cv2
+        import numpy as np
+
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ok, buf = cv2.imencode(".bmp", np.full((*size, 3), 128, dtype=np.uint8))
+        assert ok
+        buf.tofile(path)
+
+    def _run(self, tmp_path):
+        good_pool = str(tmp_path / "3_pool" / "good_pool")
+        defect_pool = str(tmp_path / "3_pool" / "defect_pool")
+        dataset_path = str(tmp_path / "4_dataset")
+        return good_pool, defect_pool, dataset_path, dict(
+            defect_pool_path=defect_pool, good_pool_path=good_pool,
+            dataset_path=dataset_path, train_ratio=1.0, seed=42)
+
+    def test_broken_dataset_copy_is_recopied_from_valid_pool(self, tmp_path):
+        good_pool, _, dataset_path, kwargs = self._run(tmp_path)
+        self._write_bmp(os.path.join(good_pool, "g0_0.bmp"))
+        split_pool_to_train_test(**kwargs)
+        dst = os.path.join(dataset_path, "train", "good", "g0_0.bmp")
+        with open(dst, "wb") as f:
+            f.write(b"BM" + b"\x00" * 52)
+
+        result = split_pool_to_train_test(**kwargs)
+
+        with open(os.path.join(good_pool, "g0_0.bmp"), "rb") as a, open(dst, "rb") as b:
+            assert a.read() == b.read()
+        assert result["good_to_train"] == 1
+
+    def test_copy_failure_leaves_no_partial_file(self, tmp_path, monkeypatch):
+        import shutil
+
+        good_pool, _, dataset_path, kwargs = self._run(tmp_path)
+        self._write_bmp(os.path.join(good_pool, "g0_0.bmp"))
+
+        def failing_copy(src, dst, *args, **kwargs):
+            with open(dst, "wb") as f:
+                f.write(b"BM")
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(shutil, "copyfile", failing_copy)
+        monkeypatch.setattr(shutil, "copy2", failing_copy)
+
+        try:
+            split_pool_to_train_test(**kwargs)
+        except OSError:
+            pass
+
+        assert os.listdir(os.path.join(dataset_path, "train", "good")) == []
